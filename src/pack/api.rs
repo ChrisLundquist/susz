@@ -454,6 +454,64 @@ mod tests {
 
     const META: &str = r#"{"exporter":{"name":"t","version":"0"},"format":{"version":"3.1.0"}}"#;
 
+    #[test]
+    fn proof_output_crosses_the_child_buffer() {
+        // One block starts just before the boundary. Its literal alone
+        // exceeds the room in the final segment. A second block follows.
+        let build = |threads| {
+            let mut p = Packer::new();
+            p.meta(META).unwrap();
+            let head = |name| Head {
+                name,
+                level_params: vec![],
+                ty: 0,
+            };
+            for (i, name) in ["prior", "first", "second"].into_iter().enumerate() {
+                p.name_str(i as u64 + 1, 0, name).unwrap();
+            }
+            let end = super::super::pk::SEG;
+            p.sort(0, 0).unwrap();
+            p.str_lit(1, "prior").unwrap();
+            p.decl(&Decl::Thm {
+                head: head(1),
+                value: 1,
+                all: vec![1],
+            })
+            .unwrap();
+            for i in 2..end - 1 {
+                p.sort(i, 0).unwrap();
+            }
+            p.str_lit(end - 1, "a proof with a long payload").unwrap();
+            p.app(end, end - 1, end - 1).unwrap();
+            p.str_lit(end + 1, "next").unwrap();
+            for (name, value) in [(2, end), (3, end + 1)] {
+                p.decl(&Decl::Thm {
+                    head: head(name),
+                    value,
+                    all: vec![name],
+                })
+                .unwrap();
+            }
+            let (bytes, stats) = p.to_vec(&Options { threads }).unwrap();
+            assert_eq!(stats.blocks, 3);
+            assert_eq!(stats.proofs_bytes, 45);
+            bytes
+        };
+        let bytes = build(1);
+        assert!(bytes == build(4));
+        let file = crate::read::File::open(&bytes).unwrap();
+        let proofs = file.body(file.section(crate::format::SEC_PROOFS).unwrap());
+        let mut expected = vec![15, 5];
+        expected.extend_from_slice(b"prior");
+        expected.extend_from_slice(&[15, 27]);
+        expected.extend_from_slice(b"a proof with a long payload");
+        expected.extend_from_slice(&[10, 1, 1, 15, 4]);
+        expected.extend_from_slice(b"next");
+        assert_eq!(proofs, expected);
+        crate::index::verify_index(&file).unwrap();
+        assert!(matches!(crate::verify(&bytes), crate::Outcome::Accepted(_)));
+    }
+
     // The same export as ndjson and as records: the same bytes.
     #[test]
     fn records_pack_as_their_ndjson() {
