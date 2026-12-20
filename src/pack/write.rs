@@ -1137,7 +1137,7 @@ unsafe fn main_run(cx: &Ctx, st: &mut St, cend: u32, out: &mut Vec<u8>) {
                 let lo = sl;
                 sl += cx.long_leaves.len_at(i, *sa.add(i));
                 out.set_len(op.offset_from(ob) as usize);
-                main_other(cx.x, lo, out, mref);
+                main_other(&cx.x[lo..sl], out, mref);
                 out.reserve(32768 * 24);
                 ob = out.as_mut_ptr();
                 op = ob.add(out.len());
@@ -1208,7 +1208,7 @@ unsafe fn owned_run<const LARGE: bool>(
                 let lo = sl;
                 sl += cx.long_leaves.len_at(i, *sa.add(i));
                 buf.set_len(cp.offset_from(cb) as usize);
-                owned_other(cx.x, lo, buf, &er, cx.name_f, cx.level_f);
+                owned_other(&cx.x[lo..sl], buf, &er, cx.name_f, cx.level_f);
                 buf.reserve(64);
                 cb = buf.as_mut_ptr();
                 cp = cb.add(buf.len());
@@ -1482,43 +1482,10 @@ fn xchildren(
     }
 }
 
-// Where the record of section 9 at off ends.
-fn rec_end(xb: &[u8], off: usize) -> usize {
-    let mut q = off + 1;
-    match xb[off] {
-        7 | 8 => {
-            rv(xb, &mut q);
-        }
-        9 => {
-            rv(xb, &mut q);
-            let k = rv(xb, &mut q);
-            for _ in 0..k {
-                rv(xb, &mut q);
-            }
-        }
-        13 => {
-            for _ in 0..4 {
-                rv(xb, &mut q);
-            }
-        }
-        14 | 15 => {
-            let l = rv(xb, &mut q) as usize;
-            q += l;
-        }
-        16 => {
-            for _ in 0..3 {
-                rv(xb, &mut q);
-            }
-        }
-        _ => unreachable!(),
-    }
-    q
-}
-
 #[inline(never)]
-fn main_other(xb: &[u8], off: usize, out: &mut Vec<u8>, mref: impl Fn(u32) -> u64) {
-    let tag = xb[off];
-    let mut q = off + 1;
+fn main_other(xb: &[u8], out: &mut Vec<u8>, mref: impl Fn(u32) -> u64) {
+    let tag = xb[0];
+    let mut q = 1;
     match tag {
         13 => {
             out.push(13);
@@ -1535,29 +1502,28 @@ fn main_other(xb: &[u8], off: usize, out: &mut Vec<u8>, mref: impl Fn(u32) -> u6
             let c = rv(xb, &mut q) as u32;
             wv(out, mref(c));
         }
-        _ => {
-            let end = rec_end(xb, off);
-            out.extend_from_slice(&xb[off..end]);
-        }
+        // No children to renumber. The caller supplied the whole record.
+        _ => out.extend_from_slice(xb),
     }
 }
 
 #[inline(never)]
 fn owned_other(
     xb: &[u8],
-    off: usize,
     buf: &mut Vec<u8>,
     er: &dyn Fn(u32) -> u64,
     name_f: &[u32],
     level_f: &[u32],
 ) {
-    let tag = xb[off];
-    let mut q = off + 1;
+    let tag = xb[0];
+    let mut q = 1;
+    // Variables and literals already have their final encoding.
+    if matches!(tag, 7 | 14 | 15) {
+        buf.extend_from_slice(xb);
+        return;
+    }
     buf.push(tag);
     match tag {
-        7 => {
-            wv(buf, rv(xb, &mut q));
-        }
         8 => {
             let l = rv(xb, &mut q) as usize;
             wv(buf, level_f[l] as u64);
@@ -1580,11 +1546,6 @@ fn owned_other(
                 wv(buf, er(c));
             }
         }
-        14 | 15 => {
-            buf.pop();
-            let end = rec_end(xb, off);
-            buf.extend_from_slice(&xb[off..end]);
-        }
         16 => {
             let n = rv(xb, &mut q) as usize;
             wv(buf, name_f[n] as u64);
@@ -1594,4 +1555,28 @@ fn owned_other(
         }
         _ => unreachable!(),
     }
+}
+
+#[test]
+fn copy_only_records_without_references() {
+    let no_children = |_: u32| -> u64 { panic!("unexpected child") };
+    let mut main = vec![3];
+    let mut proof = vec![3];
+    for record in [
+        &[7, 128, 1][..],
+        &[14, 0],
+        &[14, 2, 255, 3],
+        &[15, 3, 1, 2, 3],
+    ] {
+        main_other(record, &mut main, no_children);
+        owned_other(record, &mut proof, &no_children, &[], &[]);
+        assert!(main.ends_with(record));
+        assert_eq!(main, proof);
+    }
+    // A constant in a proof still has its name and levels remapped.
+    let c = [9, 1, 2, 0, 1];
+    main_other(&c, &mut main, no_children);
+    owned_other(&c, &mut proof, &no_children, &[4, 5], &[8, 9]);
+    assert!(main.ends_with(&c));
+    assert!(proof.ends_with(&[9, 5, 2, 8, 9]));
 }
