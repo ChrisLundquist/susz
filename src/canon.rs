@@ -97,11 +97,14 @@ impl Canon {
         Self::allocated(slots, n + 1, n + 1, false)
     }
 
-    // The reader and parallel packer opt in. Roughly half of Mathlib's
-    // canonical names immediately follow their prefix, so start with half as
-    // many hash entries. The counts in the file are just hints.
+    // The counts in a Susz file are just hints.
     pub(crate) fn reader(n: usize) -> Canon {
-        let n = n.clamp(1, 1 << 22);
+        Self::adjacent(n.clamp(1, 1 << 22))
+    }
+
+    // Roughly half of Mathlib's canonical names immediately follow
+    // their prefix, so start with half as many hash entries.
+    pub(crate) fn adjacent(n: usize) -> Canon {
         let slots = n.next_power_of_two().max(1 << 16);
         Self::allocated(slots, n, n / 2 + 1, true)
     }
