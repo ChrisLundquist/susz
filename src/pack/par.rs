@@ -310,7 +310,8 @@ pub fn make_canon(s: &[u8], names: u32) -> (crate::canon::Canon, Vec<u32>) {
     let mut canon: Vec<u32> = Vec::with_capacity(names as usize);
     // Name records are now in file order. As in the reader, a name
     // immediately following its canonical prefix needs no hash entry.
-    let mut cn = crate::canon::Canon::reader(names as usize);
+    // The merge has counted the records, so reserve for all of them.
+    let mut cn = crate::canon::Canon::adjacent(names as usize);
     canon.push(0);
     let mut p = 0usize;
     while p < s.len() {
