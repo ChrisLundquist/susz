@@ -918,6 +918,8 @@ unsafe fn prefetch(p: *const u16) {
 
 // The explicit child is the one likely to be far away. The predecessor
 // shares a cache line with the current expression most of the time.
+// At a leaf the word is a length, not an id. This non-faulting hint uses
+// wrapping arithmetic and never dereferences the resulting pointer.
 #[inline(always)]
 unsafe fn prefetch_child(ow: *const u16, av: *const u32, i: usize) {
     if i >= PD {
