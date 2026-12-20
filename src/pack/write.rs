@@ -22,6 +22,56 @@ const KFLAG: u8 = 0x20;
 const GROUP: usize = 1 << 16;
 const _: () = assert!(SEG as usize % GROUP == 0);
 
+// A segment's proof bytes are emitted after all of MAIN. Once the
+// worker has finished reading its child column, keep the bytes there.
+// Long records or a block spanning several segments can need more room.
+struct ProofChunk<'a> {
+    space: &'a mut [u8],
+    used: usize,
+    overflow: Vec<u8>,
+}
+
+impl<'a> ProofChunk<'a> {
+    fn new(children: &'a mut [u32]) -> Self {
+        // SAFETY: the slice is exclusive, initialized and padding-free.
+        // Every byte pattern is valid for u32. Nothing reads these ids again.
+        let len = std::mem::size_of_val(children);
+        let space = unsafe { std::slice::from_raw_parts_mut(children.as_mut_ptr().cast(), len) };
+        Self {
+            space,
+            used: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        let n = bytes.len().min(self.space.len() - self.used);
+        self.space[self.used..self.used + n].copy_from_slice(&bytes[..n]);
+        self.used += n;
+        if n < bytes.len() {
+            self.overflow.extend_from_slice(&bytes[n..]);
+        }
+    }
+}
+
+#[test]
+fn proof_chunks_spill_in_order() {
+    for len in [0, 1, 3, 4, 5, 7, 8, 9, 31] {
+        let bytes: Vec<u8> = (0..len).collect();
+        for split in 0..=bytes.len() {
+            let mut words = [u32::MAX; 2];
+            let mut proof = ProofChunk::new(&mut words);
+            proof.extend_from_slice(&bytes[..split]);
+            proof.extend_from_slice(&[]);
+            proof.extend_from_slice(&bytes[split..]);
+            let n = bytes.len().min(8);
+            assert_eq!(proof.used, n);
+            assert_eq!(&proof.space[..n], &bytes[..n]);
+            assert_eq!(proof.overflow, &bytes[n..]);
+        }
+    }
+}
+
 struct Sink<'w, W: Write> {
     w: &'w mut W,
     total: u64,
@@ -230,7 +280,6 @@ fn interleaved_pieces_follow_their_owner() {
 struct Ctx<'a> {
     ow: *const u16,
     k: *const u8,
-    a: *const u32,
     long_leaves: &'a LongLeaves,
     // per 32 expressions: frontier items before them (high half), and which
     // of them are frontier items (low half)
@@ -249,7 +298,6 @@ struct Ctx<'a> {
     pool: std::sync::Mutex<Vec<SegOut>>,
     // columns given back once a segment is written
     kcol: &'a [u8],
-    acol: &'a [u32],
     extra: &'a [u32],
 }
 unsafe impl Sync for Ctx<'_> {}
@@ -483,18 +531,25 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, threads: usize) -> R<Stats> {
     let mut refl = false;
     ix_kind.reserve(nd);
     ix_off.reserve(nd);
-    // PROOFS grows while the columns already written are given back (its
-    // pages are only taken as they are written).
-    let mut proofs: Vec<u8> = Vec::with_capacity(n * 3 + n / 2 + 4096);
+    // Divide the child column at segment boundaries. Each worker takes
+    // one exclusive slice and returns it with its output, in file order.
+    let mut children = std::mem::take(&mut cols.a);
+    let mut chunks = Vec::with_capacity(segs.len());
     let mut lazy = 0u64;
     // block parts of the segments joined so far whose declaration is still to come
     let mut carry: HashMap<u32, Vec<u8>> = HashMap::new();
     let mut prev_end = (0usize, 0u32, 1usize, 1usize, 0u32, 0usize, 0usize, 0u32);
     {
+        let mut rest = &mut children[..];
+        let mut inputs = Vec::with_capacity(segs.len());
+        for sg in &segs {
+            let (part, tail) = rest.split_at_mut((sg.e1 - sg.e0) as usize);
+            inputs.push(std::sync::Mutex::new(Some(part)));
+            rest = tail;
+        }
         let ctx = Ctx {
             ow: pk.owner.as_ptr(),
             k: cols.k.as_ptr(),
-            a: cols.a.as_ptr(),
             long_leaves: &cols.long_leaves,
             fw: fw.as_ptr(),
             x: &cols.x,
@@ -508,11 +563,12 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, threads: usize) -> R<Stats> {
             wide: &pk.wide,
             segs: &segs,
             kcol: &cols.k,
-            acol: &cols.a,
             extra: &cols.extra,
             pool: std::sync::Mutex::new(Vec::new()),
         };
-        let mut join = |j: usize, so: SegOut| -> R<()> {
+        let mut join = |j: usize, (so, part)| -> R<()> {
+            let so: SegOut = so;
+            let mut proofs = ProofChunk::new(part);
             let sg = &segs[j];
             let start = (
                 sg.p,
@@ -586,13 +642,19 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, threads: usize) -> R<Stats> {
                         .extend_from_slice(&arena[piece_range(pieces, i, arena.len())]);
                 }
             }
+            super::give_back_range(proofs.space, proofs.used, proofs.space.len());
+            chunks.push(proofs);
             ctx.pool.lock().unwrap().push(so);
             Ok(())
         };
         pipeline(
             threads,
             segs.len(),
-            |j| unsafe { write_seg(&ctx, j) },
+            |j| {
+                let part = inputs[j].lock().unwrap().take().unwrap();
+                let so = unsafe { write_seg(&ctx, j, part) };
+                (so, part)
+            },
             &mut join,
         )?;
     }
@@ -621,12 +683,17 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, threads: usize) -> R<Stats> {
     }
     dir.push((format::SEC_MAIN, format::MUST_UNDERSTAND, moff, mlen));
     let poff = sink.total;
-    let plen = proofs.len() as u64;
+    for chunk in chunks {
+        sink.put(&chunk.space[..chunk.used])?;
+        sink.put(&chunk.overflow)?;
+        super::give_back_range(chunk.space, 0, chunk.used);
+        super::give_back(chunk.overflow);
+    }
+    super::give_back(children);
+    let plen = sink.total - poff;
     if lazy > 0 {
-        sink.put(&proofs)?;
         dir.push((format::SEC_PROOFS, format::MUST_UNDERSTAND, poff, plen));
     }
-    super::give_back(proofs);
     tm.lap("PROOFS out");
     let ix = build_index(&ix_kind, &ix_off, &ix_blen, &table);
     let off = sink.total;
@@ -744,7 +811,7 @@ fn pipeline<T: Send>(
 }
 
 // The segment j's MAIN bytes and block parts.
-unsafe fn write_seg(cx: &Ctx, j: usize) -> SegOut {
+unsafe fn write_seg(cx: &Ctx, j: usize, children: &[u32]) -> SegOut {
     let sg = &cx.segs[j];
     let s = cx.s;
     let mut so = cx.pool.lock().unwrap().pop().unwrap_or_default();
@@ -755,6 +822,8 @@ unsafe fn write_seg(cx: &Ctx, j: usize) -> SegOut {
     so.head.clear();
     so.tail.clear();
     let mut st = St {
+        children,
+        first: sg.e0 as usize,
         e: sg.e0,
         sn: sg.sn,
         sl: sg.sl,
@@ -876,13 +945,14 @@ unsafe fn write_seg(cx: &Ctx, j: usize) -> SegOut {
     // the columns of this segment are not read again
     let (e0, e1) = (sg.e0 as usize, sg.e1 as usize);
     super::give_back_range(cx.kcol, e0, e1);
-    super::give_back_range(cx.acol, e0, e1);
     super::give_back_range(cx.extra, sg.sn, st.sn);
     so
 }
 
 // Where a worker is in its segment.
-struct St {
+struct St<'a> {
+    children: &'a [u32],
+    first: usize,
     e: u32,
     sn: usize,
     sl: usize, // byte offset in x
@@ -1158,7 +1228,7 @@ unsafe fn walk_owned(
 // 24 bytes each reserved).
 #[inline(never)]
 unsafe fn main_run(cx: &Ctx, st: &mut St, cend: u32, out: &mut Vec<u8>) {
-    let (sk, sa, extra) = (cx.k, cx.a, cx.extra);
+    let (sk, sa, extra) = (cx.k, st.children, cx.extra);
     let (mut e, mut sn, mut sl) = (st.e, st.sn, st.sl);
     let mut ob = out.as_mut_ptr();
     let mut op = ob.add(out.len());
@@ -1171,7 +1241,7 @@ unsafe fn main_run(cx: &Ctx, st: &mut St, cend: u32, out: &mut Vec<u8>) {
         match kind {
             1 => {
                 *op = 10;
-                let (a, b) = read_pair(*sa.add(i), extra, &mut sn, i, kx);
+                let (a, b) = read_pair(sa[i - st.first], extra, &mut sn, i, kx);
                 op = pv(op.add(1), mref(a));
                 op = pv(op, mref(b));
             }
@@ -1180,13 +1250,13 @@ unsafe fn main_run(cx: &Ctx, st: &mut St, cend: u32, out: &mut Vec<u8>) {
                 *op.add(1) = ((kind - 2) & 3) as u8;
                 op = pv(op.add(2), extra[sn] as u64);
                 sn += 1;
-                let (a, b) = read_pair(*sa.add(i), extra, &mut sn, i, kx);
+                let (a, b) = read_pair(sa[i - st.first], extra, &mut sn, i, kx);
                 op = pv(op, mref(a));
                 op = pv(op, mref(b));
             }
             _ => {
                 let lo = sl;
-                sl += cx.long_leaves.len_at(i, *sa.add(i));
+                sl += cx.long_leaves.len_at(i, sa[i - st.first]);
                 out.set_len(op.offset_from(ob) as usize);
                 main_other(cx.x, lo, out, mref);
                 out.reserve(32768 * 24);
@@ -1219,7 +1289,7 @@ unsafe fn owned_run<const LARGE: bool>(
     size: u32,
     buf: &mut Vec<u8>,
 ) {
-    let (sk, sa, extra) = (cx.k, cx.a, cx.extra);
+    let (sk, sa, extra) = (cx.k, st.children, cx.extra);
     let (mut e, mut sn, mut sl) = (st.e, st.sn, st.sl);
     buf.reserve(64);
     let mut cb = buf.as_mut_ptr();
@@ -1242,7 +1312,7 @@ unsafe fn owned_run<const LARGE: bool>(
         match kind {
             1 => {
                 *cp = 10;
-                let (a, b) = read_pair(*sa.add(i), extra, &mut sn, i, kx);
+                let (a, b) = read_pair(sa[i - st.first], extra, &mut sn, i, kx);
                 cp = pv(cp.add(1), er(a));
                 cp = pv(cp, er(b));
             }
@@ -1251,13 +1321,13 @@ unsafe fn owned_run<const LARGE: bool>(
                 *cp.add(1) = ((kind - 2) & 3) as u8;
                 cp = pv(cp.add(2), cx.name_f[extra[sn] as usize] as u64);
                 sn += 1;
-                let (a, b) = read_pair(*sa.add(i), extra, &mut sn, i, kx);
+                let (a, b) = read_pair(sa[i - st.first], extra, &mut sn, i, kx);
                 cp = pv(cp, er(a));
                 cp = pv(cp, er(b));
             }
             _ => {
                 let lo = sl;
-                sl += cx.long_leaves.len_at(i, *sa.add(i));
+                sl += cx.long_leaves.len_at(i, sa[i - st.first]);
                 buf.set_len(cp.offset_from(cb) as usize);
                 owned_other(cx.x, lo, buf, &er, cx.name_f, cx.level_f);
                 buf.reserve(64);
